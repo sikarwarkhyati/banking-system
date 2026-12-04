@@ -1,10 +1,10 @@
 spring:
   application:
-    name: transaction-service
+    name: payment-service
   datasource:
-    url: jdbc:mysql://localhost:3306/transaction_db?createDatabaseIfNotExist=true 
-    username: banking_user
-    password: banking_pass
+    url: jdbc:mysql://localhost:3306/Payment_db?createDatabaseIfNotExist=true
+    username: ${DB_USERNAME:banking_user}
+    password: ${DB_PASSWORD:banking_pass}
     driver-class-name: com.mysql.cj.jdbc.Driver
   jpa:
     hibernate:
@@ -12,12 +12,12 @@ spring:
     show-sql: true
     properties:
       hibernate:
-        dialect: org.hibernate.dialect.MySQL8Dialect
+        dialect: org.hibernate.dialect.MySQLDialect
         format_sql: true
   kafka:
     bootstrap-servers: localhost:9092
     consumer:
-      group-id: transaction-service-group
+      group-id: payment-service-group
       auto-offset-reset: earliest
       key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
       value-deserializer: org.springframework.kafka.support.serializer.JsonDeserializer
@@ -52,6 +52,6 @@ management:
 
 logging:
   level:
-    com.banking.transactionservice: DEBUG
+    com.banking.paymentservice: DEBUG
     org.springframework.kafka: INFO
     org.hibernate.SQL: DEBUG
