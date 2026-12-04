@@ -114,7 +114,7 @@ public class AccountService {
 
     // Locks the account row so concurrent balance changes happen one at a time
     private Account findAccountForUpdate(String accountNumber) {
-        return accountRepository.findByAccountNumberForUpdate(accountNumber)
+        return accountRepository.findByAccountNumber(accountNumber)
                 .orElseThrow(() -> new AccountNotFoundException(accountNumber));
     }
 
