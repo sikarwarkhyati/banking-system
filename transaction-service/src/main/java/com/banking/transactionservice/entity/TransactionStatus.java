@@ -3,7 +3,7 @@ package com.banking.transactionservice.entity;
 /**
  * TransactionStatus lifecycle
  * pending -> processing -> completed (clean flow)
- * pending -> processing -> pending verifiction(suspicious flow) -> user
+ * pending -> processing -> pending verification(suspicious flow) -> user
  * verified(otp/call) - >completed/flag(SAGA refund flow)
  * 
  */
