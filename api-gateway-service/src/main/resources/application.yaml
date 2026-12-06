@@ -14,7 +14,7 @@ spring:
             predicates:
               - Path=/api/v1/transactions/**
           - id: payment-service
-            uri: http://localhost:8083
+            uri: http://localhost:8082
             predicates:
               - Path=/api/v1/payments/**
           - id: notification-service

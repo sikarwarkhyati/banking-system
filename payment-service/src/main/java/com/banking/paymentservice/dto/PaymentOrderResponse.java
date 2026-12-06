@@ -7,7 +7,7 @@ import lombok.NoArgsConstructor;
 @Data
 @AllArgsConstructor
 @NoArgsConstructor
-public class PaymentResponse {
+public class PaymentOrderResponse {
 
     private String PaymentId;
     private String senderAccountNumber;

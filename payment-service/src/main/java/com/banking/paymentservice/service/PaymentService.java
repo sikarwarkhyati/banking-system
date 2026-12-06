@@ -1,5 +1,6 @@
 package com.banking.paymentservice.service;
 
+import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.HashMap;
 import java.util.List;
@@ -10,10 +11,11 @@ import java.util.stream.Collectors;
 import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Service;
-import org.springframework.Payment.annotation.Paymental;
+import org.springframework.beans.factory.annotation.Value;
 
 import com.banking.paymentservice.client.AccountServiceClient;
-import com.banking.paymentservice.dto.PaymentResponse;
+import com.banking.paymentservice.dto.PaymentOrderRequest;
+import com.banking.paymentservice.dto.PaymentOrderResponse;
 import com.banking.paymentservice.dto.TransferRequest;
 import com.banking.paymentservice.entity.Payment;
 import com.banking.paymentservice.entity.PaymentStatus;
@@ -28,9 +30,13 @@ import lombok.extern.slf4j.Slf4j;
 @Service
 @Slf4j
 @RequiredArgsConstructor
-public class paymentservice {
+public class PaymentService {
 
-        private final PaymentRepository PaymentRepository;
+        @Value("${razorpay.keyId}")
+        private String keyId;
+        @Value("${razorpay.keySecret}")
+        private String keySecret;
+        private final PaymentRepository paymentRepository;
         private final AccountServiceClient accountServiceClient;
         private final KafkaTemplate<String, Object> kafkaTemplate;
         private final RedisTemplate<String, String> redisTemplate;
@@ -40,188 +46,103 @@ public class paymentservice {
         private static final String Payment_REFUNDED_TOPIC = "Payment.refunded";
         private static final String FRAUD_DETECTED_TOPIC = "fraud.detected";
 
-        @Paymental
-        public PaymentResponse transfer(TransferRequest request) {
-                log.info("SAGA START - Transfer: {} -> {} amount: {}",
-                                request.getSenderAccountNumber(),
-                                request.getReceiverAccountNumber(),
-                                request.getAmount());
+        public PaymentOrderResponse createPaymentOrder(PaymentOrderRequest request) {
 
-                accountServiceClient.deductBalance(
-                                request.getSenderAccountNumber(),
-                                request.getAmount());
+                log.info("Creating payment order for account: {}", request.getAccountNumber());
 
-                Payment Payment = new Payment();
-                Payment.setSenderAccountNumber(request.getSenderAccountNumber());
-                Payment.setReceiverAccountNumber(request.getReceiverAccountNumber());
-                Payment.setAmount(request.getAmount());
-                Payment.setPaymentType(PaymentType.TRANSFER);
-                Payment.setPaymentStatus(PaymentStatus.PROCESSING);
-                Payment.setDescription(request.getDescription());
-                Payment.setReferenceNumber(UUID.randomUUID().toString());
+                String razorpayOrderId = "order_" + UUID.randomUUID().toString().replace("-", "");
 
-                Payment savedPayment = PaymentRepository.save(Payment);
-                log.info("Payment saved with ID: {}", savedPayment.getId());
+                // save payment details in the database
+                Payment payment = new Payment();
+                payment.setRazorpayOrderId(razorpayOrderId);
+                payment.setSenderAccountNumber(request.getAccountNumber());
+                payment.setAmount(request.getAmount());
+                payment.setPaymentType(PaymentType.valueOf(request.getPaymentType().toUpperCase()));
+                payment.setPaymentStatus(PaymentStatus.PENDING);
+                payment.setCreatedAt(LocalDateTime.now());
 
-                PaymentInitiatedEvent event = new PaymentInitiatedEvent(
-                                savedPayment.getId().toString(),
+                Payment savedPayment = paymentRepository.save(payment);
+
+                return new PaymentOrderResponse(savedPayment.getId().toString(),
                                 savedPayment.getSenderAccountNumber(),
-                                savedPayment.getReceiverAccountNumber(),
-                                savedPayment.getReferenceNumber(),
-                                savedPayment.getDescription(),
-                                savedPayment.getAmount());
-
-                kafkaTemplate.send(Payment_INITIATED_TOPIC, savedPayment.getId().toString(), event);
-                log.info("PaymentInitiatedEvent published to Kafka for Payment ID: {}",
-                                savedPayment.getId());
-
-                return mapToPaymentResponse(savedPayment);
+                                null,
+                                savedPayment.getRazorpayOrderId(),
+                                null,
+                                savedPayment.getAmount().toString(),
+                                savedPayment.getPaymentType().name(),
+                                savedPayment.getPaymentStatus().name(),
+                                null,
+                                null,
+                                null,
+                                savedPayment.getCreatedAt().toString(),
+                                null);
         }
 
-        public PaymentResponse getPayment(String PaymentId) {
-                Payment Payment = PaymentRepository.findById(Long.parseLong(PaymentId))
-                                .orElseThrow(() -> new RuntimeException(
-                                                "Payment not found with ID: " + PaymentId));
-                return mapToPaymentResponse(Payment);
-        }
+        public void handleWebhook(Map<String, Object> payload){
+                log.info("Received Razorpay webhook: {}", payload.get("event"));
+                String event = (String) payload.get("event");
 
-        public List<PaymentResponse> getPaymentHistory(String accountNumber) {
-                List<Payment> Payments = PaymentRepository
-                                .findBySenderAccountNumberOrReceiverAccountNumberOrderByCreatedAtDesc(accountNumber,
-                                                accountNumber);
-                return Payments.stream()
-                                .map(this::mapToPaymentResponse)
-                                .collect(Collectors.toList());
-        }
-
-        public PaymentResponse verifyOTP(String PaymentID, String otp) {
-                log.info("OTP verification for the Payment: {}", PaymentID);
-
-                Payment Payment = PaymentRepository.findById(Long.parseLong(PaymentID))
-                                .orElseThrow(() -> new RuntimeException("Payment not found" + PaymentID));
-                String otpKey = "otp:" + PaymentID;
-                String storedOtp = redisTemplate.opsForValue().get(otpKey);
-
-                if (storedOtp == null) {
-                        log.warn("OTP expired for Payment: {}", PaymentID);
-                        compensatePayment(Payment,
-                                        "OTP expired and Payment cancelled and amount refunded.");
-                        return mapToPaymentResponse(Payment);
+                if("payment.captured".equals(event)){
+                        handlePaymentSuccess(payload);
+                }else if("payment.failed".equals(event)){
+                        handlePaymentFailure(payload);
                 }
+        }
 
-                if (!storedOtp.equals(otp)) {
-                        log.warn("Wrong OTP - blocking account and refunding: {}", PaymentID);
-                        redisTemplate.delete(otpKey);
-                        blockAccountAndCompensate(Payment,
-                                        "Wrong OTP entered - Payment cancelled," + "account blocked for security");
+        public void handlePaymentSuccess(Map<String, Object> payload) {
+                try {
+                        Map<String, Object> paymentData = extractPaymentData(payload);
+                        String orderId = (String) paymentData.get("order_id");
+                        String PaymentId = (String) paymentData.get("id");
 
-                        return mapToPaymentResponse(Payment);
+                        Payment payment = paymentRepository.findByRazorpayOrderId(orderId)
+                                        .orElseThrow(() -> new RuntimeException("Payment not found"));
+
+                        payment.setRazorpayPaymentId(PaymentId);
+                        payment.setPaymentStatus(PaymentStatus.COMPLETED);
+                        paymentRepository.save(payment);
+
+                        // Publish payment completed event to Kafka
+                        Map<String, Object> event = new HashMap<>();
+                        event.put("PaymentId", payment.getId());
+                        event.put("accountNumber", payment.getSenderAccountNumber());
+                        event.put("amount", payment.getAmount());
+                        event.put("RazorpayOrderId", payment.getRazorpayOrderId());
+                        event.put("completedAt", LocalDateTime.now().toString());
+                        kafkaTemplate.send(Payment_COMPLETED_TOPIC, event);
+                        log.info("Payment completed: {}", payment.getId());
+                } catch (Exception e) {
+                        log.error("Error handling payment success webhook: {}", e.getMessage());
                 }
-
-                // OTP correct - complete Payment
-                log.info("OTP verification - completing Payment: {}", PaymentID);
-                redisTemplate.delete(otpKey);
-                completePayment(Payment);
-                return mapToPaymentResponse(Payment);
         }
 
-        private void blockAccountAndCompensate(Payment Payment, String reason) {
+        public void handlePaymentFailure(Map<String, Object> payload) {
+                try {
+                        Map<String, Object> paymentData = extractPaymentData(payload);
+                        String orderId = (String) paymentData.get("order_id");
+                        String failureReason = (String) paymentData.get("error_reason");
 
-                Map<String, Object> fraudEvent = new HashMap<>();
-                fraudEvent.put("PaymentId", Payment.getId());
-                fraudEvent.put("accountNumber", Payment.getSenderAccountNumber());
-                fraudEvent.put("reason", reason);
+                        Payment payment = paymentRepository.findByRazorpayOrderId(orderId)
+                                        .orElseThrow(() -> new RuntimeException("Payment not found"));
 
-                kafkaTemplate.send(FRAUD_DETECTED_TOPIC, Payment.getSenderAccountNumber(), fraudEvent);
-                log.warn("fraud.detected published - account: {} will be blocked, kindly contact your bank",
-                                Payment.getSenderAccountNumber());
+                        payment.setPaymentStatus(PaymentStatus.FAILED);
+                        payment.setFailureReason(failureReason);
+                        paymentRepository.save(payment);
 
-                // SAGA COMPENSATION
-                compensatePayment(Payment, reason);
-
-        }
-
-        private void completePayment(Payment Payment) {
-                Payment.setPaymentStatus(PaymentStatus.COMPLETED);
-                Payment.setCompletedAt(LocalDateTime.now());
-                PaymentRepository.save(Payment);
-
-                PaymentCompletedEvent completedEvent = new PaymentCompletedEvent(
-                                Payment.getId().toString(),
-                                Payment.getSenderAccountNumber(),
-                                Payment.getReceiverAccountNumber(),
-                                Payment.getAmount(),
-                                Payment.getDescription());
-
-                kafkaTemplate.send(Payment_COMPLETED_TOPIC, Payment.getId().toString(), completedEvent);
-
-                log.info("SAGA Completed - Payment {} completed", Payment.getId());
-
-        }
-
-        private void compensatePayment(Payment Payment, String reason) {
-                log.warn("SAGA COMPENSATION - REFUNDING: {} Account: {}",
-                                Payment.getSenderAccountNumber(),
-                                Payment.getAmount());
-
-                // Credit money back to sender synchronously
-                accountServiceClient.creditBalance(Payment.getSenderAccountNumber(), Payment.getAmount());
-
-                Payment.setPaymentStatus(PaymentStatus.FLAGGED);
-                Payment.setFailureReason(
-                                reason + "- SAGA Compensation executed, amount refunded at " + LocalDateTime.now());
-
-                PaymentRepository.save(Payment);
-
-                // PUBLISH refund event - notification service will alert the user
-                Map<String, Object> refundEvent = new HashMap<>();
-                refundEvent.put("PaymentId", Payment.getId());
-                refundEvent.put("senderAccountNumber", Payment.getSenderAccountNumber());
-                refundEvent.put("amount", Payment.getAmount());
-                refundEvent.put("reason", reason);
-
-                kafkaTemplate.send(Payment_REFUNDED_TOPIC, Payment.getId().toString(), refundEvent);
-
-                log.info("SAGA COMPENSATION COMPLETE - {} refunded to {}", Payment.getAmount(),
-                                Payment.getSenderAccountNumber());
-
-        }
-
-        public void processCleanResult(String PaymentId) {
-
-                Payment Payment = PaymentRepository.findById(Long.parseLong(PaymentId))
-                                .orElseThrow(() -> new RuntimeException("Payment not found" + PaymentId));
-                if (Payment.getPaymentStatus() != PaymentStatus.PROCESSING) {
-                        log.warn("Payment {} not PROCESSING - skipping", PaymentId);
+                        log.info("Payment failed: {}, Reason: {}", payment.getId(), failureReason);
+                } catch (Exception e) {
+                        log.error("Error handling payment failure webhook: {}", e.getMessage());
                 }
-
-                completePayment(Payment);
         }
 
-        private PaymentResponse mapToPaymentResponse(Payment Payment) {
-                PaymentResponse response = new PaymentResponse();
-                response.setPaymentId(Payment.getId().toString());
-                response.setSenderAccountNumber(Payment.getSenderAccountNumber());
-                response.setReceiverAccountNumber(Payment.getReceiverAccountNumber());
-                response.setAmount(Payment.getAmount() != null ? Payment.getAmount().toString() : null);
-                response.setPaymentType(
-                                Payment.getPaymentType() != null ? Payment.getPaymentType().toString()
-                                                : null);
-                response.setPaymentStatus(Payment.getPaymentStatus() != null
-                                ? Payment.getPaymentStatus().toString()
-                                : null);
-                response.setDescription(Payment.getDescription());
-                response.setReferenceNumber(Payment.getReferenceNumber());
-                response.setCreatedAt(
-                                Payment.getCreatedAt() != null ? Payment.getCreatedAt().toString() : null);
-                response.setCompletedAt(
-                                Payment.getCompletedAt() != null ? Payment.getCompletedAt().toString() : null);
-                return response;
+        private Map<String, Object> extractPaymentData(Map<String, Object> payload) {
+                Map<String, Object> entity = (Map<String, Object>) payload.get("payload");
+                Map<String, Object> paymentWrapper = (Map<String, Object>) entity.get("payment");
+                return (Map<String, Object>) paymentWrapper.get("entity");
         }
 
-        public void handleWebhook(String payload, String signature) {
-                // TODO Auto-generated method stub
-                throw new UnsupportedOperationException("Unimplemented method 'handleWebhook'");
+        public void processCleanResult(String paymentId) {
+                log.info("Processing clean fraud result for payment: {}", paymentId);
         }
 
 }

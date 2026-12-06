@@ -26,7 +26,7 @@ public class PaymentEventConsumer {
     private final PaymentRepository PaymentRepository;
     private final KafkaTemplate<String, Object> kafkaTemplate;
     private final RedisTemplate<String, String> redisTemplate;
-    private final paymentservice paymentservice;
+    private final PaymentService paymentservice;
     private static final long OTP_EXPIRY_MINUTES = 5;
 
     // Consume verification.required
